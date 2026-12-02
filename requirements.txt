@@ -1,0 +1,27 @@
+# Web Framework & Server
+fastapi==0.104.1
+uvicorn[standard]==0.24.0.post1
+
+# Database & ORM (PostgreSQL)
+sqlalchemy==2.0.23
+asyncpg==0.29.0
+alembic==1.12.1
+
+# Background Tasks & Caching (Redis)
+celery==5.3.6
+redis==5.0.1
+
+# Authentication (JWT)
+passlib[bcrypt]==1.7.4
+python-jose[cryptography]==3.3.0
+email-validator==2.2.0
+bcrypt==4.2.0
+
+# Email Notifications
+resend==0.7.1
+
+# Environment & Utilities
+pydantic-settings==2.1.0
+openpyxl==3.1.5
+reportlab==4.2.5
+python-multipart==0.0.12
