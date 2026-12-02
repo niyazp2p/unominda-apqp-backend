@@ -57,8 +57,8 @@ class _InMemoryRedisFallback:
         return False
 
     async def eval(self, script: str, numkeys: int, *args: Any) -> Any:
-        # Compatible with sliding-window rate limiter Lua script return shape [allowed, retry_after]
-        return [1, 60]
+        # Compatible with sliding-window rate limiter return shape: [allowed, remaining, retry_after]
+        return [1, 99, 0]
 
     async def aclose(self) -> None:
         self._store.clear()
