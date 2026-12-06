@@ -152,7 +152,13 @@ async def list_global_activities(
         select(DMPActivity, Project, ProjectGate.gate_number)
         .join(Project, DMPActivity.project_id == Project.id)
         .join(ProjectGate, DMPActivity.gate_id == ProjectGate.id)
-        .options(selectinload(DMPActivity.owner), selectinload(DMPActivity.depends_on))
+        .options(
+            selectinload(DMPActivity.owner),
+            selectinload(DMPActivity.checker),
+            selectinload(DMPActivity.approver),
+            selectinload(DMPActivity.depends_on),
+            selectinload(DMPActivity.linked_checklists),
+        )
         .where(*grid_filters)
         .order_by(Project.project_code.asc(), ProjectGate.gate_number.asc(), DMPActivity.serial_no.asc())
         .offset(offset)

@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -241,13 +241,37 @@ class DMPService:
         gate_number: int,
         project: Optional[Project] = None,
     ) -> DMPActivityOut:
+        unloaded = inspect(activity).unloaded
+
         slip_days, is_delayed = cls.compute_activity_metrics(activity)
-        owner_ref = UserRefOut.model_validate(activity.owner) if activity.owner else None
-        checker_ref = UserRefOut.model_validate(activity.checker) if getattr(activity, "checker", None) else None
-        approver_ref = UserRefOut.model_validate(activity.approver) if getattr(activity, "approver", None) else None
-        proj_ref = project or getattr(activity, "project", None)
-        dep_name = activity.depends_on.activity_name if getattr(activity, "depends_on", None) else None
-        linked_chk_count = len(getattr(activity, "linked_checklists", None) or [])
+        owner_ref = (
+            UserRefOut.model_validate(activity.owner)
+            if "owner" not in unloaded and activity.owner
+            else None
+        )
+        checker_ref = (
+            UserRefOut.model_validate(activity.checker)
+            if "checker" not in unloaded and activity.checker
+            else None
+        )
+        approver_ref = (
+            UserRefOut.model_validate(activity.approver)
+            if "approver" not in unloaded and activity.approver
+            else None
+        )
+        proj_ref = project or (
+            getattr(activity, "project", None) if "project" not in unloaded else None
+        )
+        dep_name = (
+            activity.depends_on.activity_name
+            if "depends_on" not in unloaded and activity.depends_on
+            else None
+        )
+        linked_chk_count = (
+            len(activity.linked_checklists)
+            if "linked_checklists" not in unloaded and activity.linked_checklists
+            else 0
+        )
 
         return DMPActivityOut(
             id=activity.id,
