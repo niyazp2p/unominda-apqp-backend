@@ -155,6 +155,11 @@ class RequirementStatusSlice(BaseModel):
     count: int
     percentage: float
 
+class RequirementActivityLinkageOut(BaseModel):
+    total_planned_activity: int
+    on_time_completed: int
+    closed_with_delay: int
+    overdue: int
 
 class RequirementsOverviewResponse(BaseModel):
     project_id: uuid.UUID
@@ -164,3 +169,4 @@ class RequirementsOverviewResponse(BaseModel):
     trend_series: List[RequirementsTrendPoint]
     status_breakdown: List[RequirementStatusSlice]
     recent_requirements: List[RequirementOut]
+    activity_linkage: RequirementActivityLinkageOut

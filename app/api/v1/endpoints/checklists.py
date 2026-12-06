@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,22 +13,21 @@ from app.core.rate_limiter import api_rate_limiter
 from app.models.apqp import (
     ChecklistResponse,
     ChecklistTemplate,
+    ChecklistTemplateItem,
+    DMPActivity,
     Observation,
     Project,
     ProjectChecklist,
     ProjectGate,
 )
-from app.models.apqp import ChecklistTemplateItem
-from app.schemas.checklists import (
-    ChecklistTemplateCreateRequest,
-    GlobalChecklistsKPIsOut,
-    GlobalChecklistsResponse,
-)
 from app.models.identity import User
 from app.schemas.checklists import (
     ChecklistResponseOut,
     ChecklistResponseUpdateRequest,
+    ChecklistTemplateCreateRequest,
     ChecklistTemplateOut,
+    GlobalChecklistsKPIsOut,
+    GlobalChecklistsResponse,
     ProjectChecklistDetailResponse,
     ProjectChecklistHeaderUpdateRequest,
     ProjectChecklistSummaryOut,
@@ -50,6 +49,9 @@ async def _load_checklist_with_tree(
         .options(
             selectinload(ProjectChecklist.project),
             selectinload(ProjectChecklist.gate),
+            selectinload(ProjectChecklist.linked_dmp_activity),
+            selectinload(ProjectChecklist.verified_by),
+            selectinload(ProjectChecklist.approved_by),
             selectinload(ProjectChecklist.responses).selectinload(
                 ChecklistResponse.reviewed_by
             ),
@@ -73,7 +75,7 @@ async def list_checklist_templates(
     _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[ChecklistTemplateOut]:
-    """Lists standardized Uno Minda SOP Checksheet templates (e.g., SOP_0703_F57)."""
+    """Lists standardized Uno Minda SOP Checksheet templates."""
     stmt = (
         select(ChecklistTemplate)
         .options(selectinload(ChecklistTemplate.items))
@@ -100,7 +102,7 @@ async def list_project_checklists(
     current_user: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[ProjectChecklistSummaryOut]:
-    """Lists all Quality Checksheets for a project with live Open/Closed/Overdue counts."""
+    """Lists all Quality Checksheets for a project with live Open/Closed/Overdue counts and DMP delay flag."""
     project = (
         await db.execute(select(Project).where(Project.id == project_id))
     ).scalar_one_or_none()
@@ -114,6 +116,9 @@ async def list_project_checklists(
         select(ProjectChecklist)
         .options(
             selectinload(ProjectChecklist.gate),
+            selectinload(ProjectChecklist.linked_dmp_activity),
+            selectinload(ProjectChecklist.verified_by),
+            selectinload(ProjectChecklist.approved_by),
             selectinload(ProjectChecklist.responses).selectinload(
                 ChecklistResponse.observations
             ),
@@ -157,7 +162,7 @@ async def update_checklist_header(
     current_user: User = Depends(require_permission("checklist:review")),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectChecklistDetailResponse:
-    """Updates checksheet Part No, Revision No, Date of Review, or Postponed/NA status."""
+    """Updates checksheet Part No, Revision No, Review Date, linked DMP activity, or status."""
     checklist = await _load_checklist_with_tree(db, checklist_id)
     verify_plant_access(current_user, checklist.project.plant_location)
 
@@ -167,7 +172,23 @@ async def update_checklist_header(
             detail=f"Gate {checklist.gate.gate_number} is already approved and locked.",
         )
 
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "linked_dmp_activity_id" in updates and updates["linked_dmp_activity_id"] is not None:
+        dmp_act = (
+            await db.execute(
+                select(DMPActivity).where(
+                    DMPActivity.id == updates["linked_dmp_activity_id"],
+                    DMPActivity.project_id == checklist.project_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not dmp_act:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Linked DMP activity not found in this project.",
+            )
+
+    for field, value in updates.items():
         setattr(checklist, field, value)
 
     await ChecklistService.recalculate_project_health(db, checklist.project_id)
@@ -190,11 +211,7 @@ async def evaluate_checklist_question(
     current_user: User = Depends(require_permission("checklist:review")),
     db: AsyncSession = Depends(get_db),
 ) -> ChecklistResponseOut:
-    """
-    Evaluates a single checksheet question (CLOSED, OPEN, or NA) and logs MOM notes.
-    If marked OPEN with assigned_to_id and target_date, automatically raises an
-    Observation ticket (OBS-YYYY-XXXX) and emails the assignee via Resend.
-    """
+    """Evaluates a single checksheet question, enforces DMP-window delay checks, and raises OBS tickets."""
     stmt = (
         select(ChecklistResponse)
         .options(
@@ -228,7 +245,6 @@ async def evaluate_checklist_question(
             detail=f"Gate {gate.gate_number} ({gate.gate_name}) is locked after approval.",
         )
 
-    # Prevent marking CLOSED/NA while an unverified Observation ticket is still active
     if payload.status in ("CLOSED", "NA"):
         active_obs = [
             o for o in (resp.observations or []) if o.status in ("OPEN", "OVERDUE")
@@ -249,7 +265,6 @@ async def evaluate_checklist_question(
     if not checklist.review_date:
         checklist.review_date = today
 
-    # Auto-create Observation ticket if reviewer flags OPEN with assignment details
     created_obs: Optional[Observation] = None
     assignee: Optional[User] = None
     if payload.status == "OPEN" and payload.assigned_to_id and payload.target_date:
@@ -307,12 +322,12 @@ async def evaluate_checklist_question(
             raised_by_name=current_user.full_name,
         )
 
-    # Reload full checklist detail and extract updated response item
     refreshed_chk = await _load_checklist_with_tree(db, checklist.id)
     detail = ChecklistService.serialize_checklist_detail(
         refreshed_chk, gate.gate_number
     )
     return next(r for r in detail.responses if r.id == resp.id)
+
 
 @router.get("/checklists", response_model=GlobalChecklistsResponse)
 async def list_all_checklists_hub(
@@ -323,7 +338,7 @@ async def list_all_checklists_hub(
     current_user: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> GlobalChecklistsResponse:
-    """Powers Concept 3 (Checklists & Templates Hub) with global KPI summary cards."""
+    """Powers Checklists & Templates Hub with global KPI summary cards."""
     tpl_count = (
         await db.execute(
             select(func.count(ChecklistTemplate.id)).where(ChecklistTemplate.is_active.is_(True))
@@ -349,6 +364,7 @@ async def list_all_checklists_hub(
         .options(
             selectinload(ProjectChecklist.project),
             selectinload(ProjectChecklist.gate),
+            selectinload(ProjectChecklist.linked_dmp_activity),
             selectinload(ProjectChecklist.verified_by),
             selectinload(ProjectChecklist.approved_by),
             selectinload(ProjectChecklist.responses).selectinload(ChecklistResponse.observations),
@@ -398,7 +414,7 @@ async def create_checklist_template(
     current_user: User = Depends(require_permission("project:create")),
     db: AsyncSession = Depends(get_db),
 ) -> ChecklistTemplateOut:
-    """Allows Admin / Super Admin to create custom SOP checksheet templates (Concept 3)."""
+    """Allows Admin / Super Admin to create custom SOP checksheet templates."""
     norm_code = payload.sop_code.strip().upper()
     dup = (
         await db.execute(select(ChecklistTemplate.id).where(ChecklistTemplate.sop_code == norm_code))

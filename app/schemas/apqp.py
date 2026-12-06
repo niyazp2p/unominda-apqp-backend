@@ -34,6 +34,9 @@ class ProjectGateSummaryOut(BaseModel):
     admin2_approved_at: Optional[datetime] = None
     unlocked_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    has_open_points: bool = False
+    is_gate_locked: bool = False
+    lock_reason: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +286,13 @@ class DMPActivityOut(BaseModel):
     status: str
     remarks: Optional[str] = None
     updated_at: datetime
+    signoff_stage: str = "MAKER_DRAFT"  # MAKER_DRAFT | CHECKER_PENDING | APPROVER_PENDING | APPROVED
+    maker_submitted_at: Optional[datetime] = None
+    checker: Optional[UserRefOut] = None
+    checker_verified_at: Optional[datetime] = None
+    approver: Optional[UserRefOut] = None
+    approver_approved_at: Optional[datetime] = None
+    linked_checklists_count: int = 0
 
 
 class DMPRevisionCreateRequest(BaseModel):
@@ -383,3 +393,12 @@ class PaginatedActivitiesResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+class DMPActivitySignoffRequest(BaseModel):
+    action: Literal[
+        "MAKER_SUBMIT",
+        "CHECKER_VERIFY",
+        "APPROVER_APPROVE",
+        "REJECT_TO_MAKER",
+    ]
+    remarks: Optional[str] = Field(default=None, max_length=1000)

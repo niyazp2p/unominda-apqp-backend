@@ -13,6 +13,9 @@ from app.schemas.apqp import UserRefOut
 from app.schemas.gate_dashboard import (
     GateApprovalActionResponse,
     GateApproveRequest,
+    GateDeviationCreateRequest,
+    GateDeviationOut,
+    GateDeviationReviewRequest,
     GateReadinessResponse,
     GateRevokeApprovalRequest,
     GateTransitionLogOut,
@@ -55,10 +58,61 @@ async def get_gate_readiness(
     current_user: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> GateReadinessResponse:
-    """Runs a live compliance diagnostic on the specified Gate."""
+    """Runs a live compliance diagnostic including within-gate open-point lock and active deviations."""
     await _verify_project_plant(db, project_id, current_user)
-    return await GateTransitionManager.evaluate_gate_readiness(
+    readiness = await GateTransitionManager.evaluate_gate_readiness(
         db, project_id, gate_number
+    )
+    await db.commit()
+    return readiness
+
+
+@router.post(
+    "/deviations",
+    response_model=GateDeviationOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_gate_deviation(
+    request: Request,
+    project_id: uuid.UUID,
+    gate_number: int,
+    payload: GateDeviationCreateRequest,
+    current_user: User = Depends(require_permission("dmp:write")),
+    db: AsyncSession = Depends(get_db),
+) -> GateDeviationOut:
+    """Logs a controlled Gate Deviation request (DEV-YYYY-XXXX) with mitigation plan and expiry date."""
+    await _verify_project_plant(db, project_id, current_user)
+    return await GateTransitionManager.create_gate_deviation(
+        db=db,
+        project_id=project_id,
+        gate_number=gate_number,
+        payload=payload,
+        actor=current_user,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@router.patch(
+    "/deviations/{deviation_id}/review",
+    response_model=GateDeviationOut,
+)
+async def review_gate_deviation(
+    request: Request,
+    project_id: uuid.UUID,
+    gate_number: int,
+    deviation_id: uuid.UUID,
+    payload: GateDeviationReviewRequest,
+    current_user: User = Depends(require_permission("gate:approve_admin1")),
+    db: AsyncSession = Depends(get_db),
+) -> GateDeviationOut:
+    """Approves or rejects a Gate Deviation; approved deviations waive matching open-point gate locks until expiry."""
+    await _verify_project_plant(db, project_id, current_user)
+    return await GateTransitionManager.review_gate_deviation(
+        db=db,
+        deviation_id=deviation_id,
+        payload=payload,
+        approver=current_user,
+        ip_address=_extract_client_ip(request),
     )
 
 
@@ -72,10 +126,7 @@ async def submit_gate_to_upline(
     current_user: User = Depends(require_permission("dmp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> GateReadinessResponse:
-    """
-    Req #5: Assigned project engineer submits a fully executed Gate to their
-    upline manager for verification and next-gate unlock.
-    """
+    """Assigned project engineer submits an unlocked, 100%-complete Gate to upline for sign-off."""
     project = await _verify_project_plant(db, project_id, current_user)
     readiness, upline = await GateTransitionManager.submit_gate_for_approval(
         db=db,
@@ -175,7 +226,7 @@ async def list_gate_transition_logs(
     current_user: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[GateTransitionLogOut]:
-    """Returns the immutable audit log of sign-offs, plan approvals, gate unlocks, and blocked attempts."""
+    """Returns the immutable audit log of sign-offs, plan approvals, deviations, gate unlocks, and blocked attempts."""
     await _verify_project_plant(db, project_id, current_user)
 
     gate = (

@@ -12,7 +12,6 @@ from app.models.apqp import (
     DMPActivity,
     DMPRevision,
     GateTransitionLog,
-    Observation,
     Project,
     ProjectChecklist,
     ProjectGate,
@@ -68,15 +67,10 @@ EXECUTION_FIELDS = {
 
 
 class DMPService:
-    """Core Gantt Week-Bucket calculator, DMP baseline protection engine, and snapshot manager."""
+    """Core Gantt Week-Bucket calculator, DMP baseline protection engine, Maker/Checker/Approver sign-off, and snapshot manager."""
 
     @staticmethod
     def assert_can_edit_plan(project: Project, actor: User) -> None:
-        """
-        Enforces Req #3 & #6:
-          - Only ADMIN_1 or SUPER_ADMIN can edit planned baseline fields.
-          - Once APPROVED_BASELINE is locked, ONLY SUPER_ADMIN can alter baseline dates/scope.
-        """
         role_name = actor.role.name
         if role_name == "SUPER_ADMIN":
             return
@@ -95,12 +89,6 @@ class DMPService:
     def assert_can_execute_activity(
         project: Project, activity: Optional[DMPActivity], actor: User
     ) -> None:
-        """
-        Enforces Req #4:
-          - Baseline plan must be APPROVED_BASELINE before execution actuals can be recorded.
-          - Execution updates are restricted to the assigned project owner (responsible_dsn_id),
-            activity owner (owner_user_id), or ADMIN_1 / SUPER_ADMIN.
-        """
         if project.dmp_plan_status != "APPROVED_BASELINE":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -120,13 +108,6 @@ class DMPService:
 
     @staticmethod
     def date_to_week_bucket(target_date: Optional[date]) -> Optional[WeekBucketOut]:
-        """
-        Maps any calendar date to Uno Minda's 4-week-per-month DMP grid:
-          Days 1..7   -> W1
-          Days 8..14  -> W2
-          Days 15..21 -> W3
-          Days 22..31 -> W4
-        """
         if target_date is None:
             return None
 
@@ -150,7 +131,6 @@ class DMPService:
         start_date: Optional[date],
         end_date: Optional[date],
     ) -> List[WeekBucketOut]:
-        """Generates the ordered list of W1-W4 buckets spanned by [start_date, end_date]."""
         if not start_date and not end_date:
             return []
 
@@ -230,7 +210,6 @@ class DMPService:
 
         ref_today = today or datetime.now(timezone.utc).date()
 
-        # Completion path
         if (
             activity.actual_end_date
             or activity.progress_pct == 100
@@ -245,7 +224,6 @@ class DMPService:
                 return "CLOSED_WITH_DELAY"
             return "COMPLETED"
 
-        # Active or unstarted path
         if activity.plan_end_date and activity.plan_end_date < ref_today:
             return "DELAYED"
 
@@ -265,8 +243,11 @@ class DMPService:
     ) -> DMPActivityOut:
         slip_days, is_delayed = cls.compute_activity_metrics(activity)
         owner_ref = UserRefOut.model_validate(activity.owner) if activity.owner else None
+        checker_ref = UserRefOut.model_validate(activity.checker) if getattr(activity, "checker", None) else None
+        approver_ref = UserRefOut.model_validate(activity.approver) if getattr(activity, "approver", None) else None
         proj_ref = project or getattr(activity, "project", None)
         dep_name = activity.depends_on.activity_name if getattr(activity, "depends_on", None) else None
+        linked_chk_count = len(getattr(activity, "linked_checklists", None) or [])
 
         return DMPActivityOut(
             id=activity.id,
@@ -292,6 +273,13 @@ class DMPService:
             is_blocker=activity.is_blocker,
             blocker_reason=activity.blocker_reason,
             document_url=activity.document_url,
+            signoff_stage=activity.signoff_stage,
+            maker_submitted_at=activity.maker_submitted_at,
+            checker=checker_ref,
+            checker_verified_at=activity.checker_verified_at,
+            approver=approver_ref,
+            approver_approved_at=activity.approver_approved_at,
+            linked_checklists_count=linked_chk_count,
             plan_weeks=cls.expand_week_buckets(
                 activity.plan_start_date, activity.plan_end_date
             )
@@ -308,6 +296,118 @@ class DMPService:
             remarks=activity.remarks,
             updated_at=activity.updated_at,
         )
+
+    @classmethod
+    async def process_activity_signoff(
+        cls,
+        db: AsyncSession,
+        activity_id: uuid.UUID,
+        action: str,
+        actor: User,
+        remarks: Optional[str] = None,
+    ) -> DMPActivityOut:
+        """
+        Enforces Activity -> Document Upload -> Linked Checksheet -> Maker / Checker / Approver chain.
+        """
+        stmt = (
+            select(DMPActivity)
+            .options(
+                selectinload(DMPActivity.gate).selectinload(ProjectGate.project),
+                selectinload(DMPActivity.owner),
+                selectinload(DMPActivity.checker),
+                selectinload(DMPActivity.approver),
+                selectinload(DMPActivity.depends_on),
+                selectinload(DMPActivity.linked_checklists),
+            )
+            .where(DMPActivity.id == activity_id)
+        )
+        activity = (await db.execute(stmt)).scalar_one_or_none()
+        if not activity:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="DMP activity not found."
+            )
+
+        project = activity.gate.project
+        now = datetime.now(timezone.utc)
+        role_name = actor.role.name
+
+        if action == "MAKER_SUBMIT":
+            cls.assert_can_execute_activity(project, activity, actor)
+            if not activity.document_url:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Upload/attach the activity deliverable document before submitting to Checker.",
+                )
+            activity.signoff_stage = "CHECKER_PENDING"
+            activity.maker_submitted_at = now
+            if not activity.actual_start_date:
+                activity.actual_start_date = now.date()
+            if activity.progress_pct < 80:
+                activity.progress_pct = 80
+            if activity.status == "NOT_STARTED":
+                activity.status = "IN_PROGRESS"
+
+        elif action == "CHECKER_VERIFY":
+            if role_name not in ("REVIEWER_NPC", "ADMIN_1", "SUPER_ADMIN"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only NPC Reviewer, Admin 1, or Super Admin can verify as Checker.",
+                )
+            if activity.signoff_stage != "CHECKER_PENDING":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot verify: activity is currently in '{activity.signoff_stage}' stage.",
+                )
+            for chk in activity.linked_checklists or []:
+                if chk.status in ("IN_PROGRESS", "DELAYED"):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Linked checksheet {chk.sop_code} must be completed before Checker sign-off.",
+                    )
+            activity.signoff_stage = "APPROVER_PENDING"
+            activity.checker_id = actor.id
+            activity.checker_verified_at = now
+            activity.progress_pct = 90
+
+        elif action == "APPROVER_APPROVE":
+            if role_name not in ("ADMIN_2", "SUPER_ADMIN"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only Admin 2 or Super Admin can grant final Approver sign-off.",
+                )
+            if activity.signoff_stage != "APPROVER_PENDING":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot approve: activity must pass Checker verification first (current: '{activity.signoff_stage}').",
+                )
+            activity.signoff_stage = "APPROVED"
+            activity.approver_id = actor.id
+            activity.approver_approved_at = now
+            activity.actual_end_date = now.date()
+            activity.progress_pct = 100
+            activity.status = cls.derive_activity_status(activity, "COMPLETED", now.date())
+
+        elif action == "REJECT_TO_MAKER":
+            if role_name not in ("REVIEWER_NPC", "ADMIN_1", "ADMIN_2", "SUPER_ADMIN"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient permissions to reject activity deliverable.",
+                )
+            activity.signoff_stage = "MAKER_DRAFT"
+            activity.checker_id = None
+            activity.checker_verified_at = None
+            activity.approver_id = None
+            activity.approver_approved_at = None
+            if activity.status in ("COMPLETED", "CLOSED_WITH_DELAY"):
+                activity.status = "IN_PROGRESS"
+                activity.actual_end_date = None
+                activity.progress_pct = 50
+
+        if remarks:
+            activity.remarks = remarks.strip()
+
+        await db.commit()
+        return cls.serialize_activity(activity, activity.gate.gate_number, project)
 
     @classmethod
     def serialize_milestone(cls, milestone: ProjectMilestone) -> MilestoneOut:
@@ -386,7 +486,6 @@ class DMPService:
         remarks: Optional[str],
         ip_address: str,
     ) -> ProjectDMPResponse:
-        """Admin submits filled planned DMP to Super Admin for final baseline approval."""
         if actor.role.name not in ("ADMIN_1", "SUPER_ADMIN"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -410,7 +509,6 @@ class DMPService:
                 detail="DMP baseline plan is already approved and locked.",
             )
 
-        # Ensure every applicable activity has planned start and end dates filled
         missing_dates = []
         for gate in sorted(project.gates, key=lambda g: g.gate_number):
             for act in gate.activities:
@@ -456,10 +554,6 @@ class DMPService:
         remarks: Optional[str],
         ip_address: str,
     ) -> ProjectDMPResponse:
-        """
-        Super Admin approves and locks the final planned DMP baseline (APPROVED_BASELINE).
-        Also works directly if Super Admin fills the DMP themselves and finalizes it.
-        """
         if approver.role.name != "SUPER_ADMIN":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -501,9 +595,10 @@ class DMPService:
         project.dmp_plan_status = "APPROVED_BASELINE"
         project.dmp_plan_approved_by_id = approver.id
         project.dmp_plan_approved_at = now
-        project.dmp_plan_approval_remarks = remarks.strip() if remarks else "Final Planned DMP Approved & Protected"
+        project.dmp_plan_approval_remarks = (
+            remarks.strip() if remarks else "Final Planned DMP Approved & Protected"
+        )
 
-        # Update latest DMPRevision header block with Verified By / Approved By
         if project.dmp_revisions:
             latest_rev = project.dmp_revisions[0]
             if project.dmp_plan_submitted_by_id and not latest_rev.verified_by_id:
@@ -528,7 +623,6 @@ class DMPService:
     async def build_full_dmp_response(
         cls, db: AsyncSession, project_id: uuid.UUID
     ) -> ProjectDMPResponse:
-        """Assembles the complete Design Micro Plan (DMP) matrix for a project."""
         today = datetime.now(timezone.utc).date()
         stmt = (
             select(Project)
@@ -541,7 +635,16 @@ class DMPService:
                 .selectinload(DMPActivity.owner),
                 selectinload(Project.gates)
                 .selectinload(ProjectGate.activities)
+                .selectinload(DMPActivity.checker),
+                selectinload(Project.gates)
+                .selectinload(ProjectGate.activities)
+                .selectinload(DMPActivity.approver),
+                selectinload(Project.gates)
+                .selectinload(ProjectGate.activities)
                 .selectinload(DMPActivity.depends_on),
+                selectinload(Project.gates)
+                .selectinload(ProjectGate.activities)
+                .selectinload(DMPActivity.linked_checklists),
                 selectinload(Project.gates).selectinload(ProjectGate.submitted_by),
                 selectinload(Project.gates).selectinload(ProjectGate.admin1_approved_by),
                 selectinload(Project.gates).selectinload(ProjectGate.admin2_approved_by),
@@ -595,7 +698,6 @@ class DMPService:
             total_all_applicable += len(applicable)
             total_all_completed += len(completed)
 
-            # Aggregate Checksheet Open / Closed / Overdue points for Concept 1 bottom summary cards
             g_open = 0
             g_closed = 0
             g_overdue = 0

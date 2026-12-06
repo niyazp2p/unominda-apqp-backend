@@ -41,7 +41,7 @@ class Project(Base):
     )  # FMS | BTP
     customer_name: Mapped[str] = mapped_column(
         String(100), index=True, nullable=False
-    )  # e.g., MSIL, MG, TRIDYON
+    )  # e.g., MSIL, TKML, SMG, M&M
     model_name: Mapped[str] = mapped_column(
         String(100), index=True, nullable=False
     )  # e.g., Y43, EO-100, YHB
@@ -86,9 +86,9 @@ class Project(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
 
-    # DMP Baseline Plan Governance & Lock (Req #3 & #6)
+    # DMP Baseline Plan Governance & Lock
     dmp_plan_status: Mapped[str] = mapped_column(
-        String(30), index=True, default="DRAFT_PLAN", nullable=False
+        String(30), index=True, default="DRAFT_PLAN", server_default="DRAFT_PLAN", nullable=False
     )  # DRAFT_PLAN | PENDING_PLAN_APPROVAL | APPROVED_BASELINE
     dmp_plan_submitted_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -148,6 +148,12 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="ProjectGate.gate_number",
     )
+    deviations: Mapped[List["GateDeviation"]] = relationship(
+        "GateDeviation",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="GateDeviation.created_at.desc()",
+    )
     dmp_revisions: Mapped[List["DMPRevision"]] = relationship(
         "DMPRevision",
         back_populates="project",
@@ -178,7 +184,8 @@ class Project(Base):
 
 class ProjectGate(Base):
     """
-    Enforces the 4 mandatory Uno Minda APQP Stage-Gates and Upline / Dual Admin sign-offs:
+    Enforces the 4 mandatory Uno Minda APQP Stage-Gates, open-point locks,
+    gate deviations, and Upline / Dual Admin sign-offs:
       1: Requirement Review
       2: Design Review
       3: Validation Review
@@ -205,7 +212,16 @@ class ProjectGate(Base):
         String(15), default="YELLOW", nullable=False
     )  # GREEN | YELLOW | RED
 
-    # Engineer Gate Completion Submission -> Upline Escalation (Req #5)
+    # Within-Gate Open-Point Lock State (Sprint 1 Wiring)
+    has_open_points: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    is_gate_locked: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    lock_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # Engineer Gate Completion Submission -> Upline Escalation
     submitted_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -248,6 +264,12 @@ class ProjectGate(Base):
     admin2_approved_by: Mapped[Optional["User"]] = relationship(
         "User", foreign_keys=[admin2_approved_by_id]
     )
+    deviations: Mapped[List["GateDeviation"]] = relationship(
+        "GateDeviation",
+        back_populates="gate",
+        cascade="all, delete-orphan",
+        order_by="GateDeviation.created_at.desc()",
+    )
     activities: Mapped[List["DMPActivity"]] = relationship(
         "DMPActivity",
         back_populates="gate",
@@ -271,8 +293,66 @@ class ProjectGate(Base):
     )
 
 
+class GateDeviation(Base):
+    """
+    Controlled engineering/customer deviation record allowing a Gate to proceed
+    with time-bound open points under documented mitigation and approval.
+    """
+    __tablename__ = "gate_deviations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    deviation_code: Mapped[str] = mapped_column(
+        String(40), unique=True, index=True, nullable=False
+    )  # e.g., DEV-2026-0001
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    gate_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("project_gates.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    observation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("observations.id", ondelete="SET NULL"), nullable=True
+    )
+
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    mitigation_plan: Mapped[str] = mapped_column(Text, nullable=False)
+    expiry_date: Mapped[date] = mapped_column(Date, index=True, nullable=False)
+
+    status: Mapped[str] = mapped_column(
+        String(20), index=True, default="PENDING", server_default="PENDING", nullable=False
+    )  # PENDING | APPROVED | REJECTED | EXPIRED
+
+    requested_by_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    approved_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewer_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    project: Mapped["Project"] = relationship("Project", back_populates="deviations")
+    gate: Mapped["ProjectGate"] = relationship("ProjectGate", back_populates="deviations")
+    observation: Mapped[Optional["Observation"]] = relationship(
+        "Observation", foreign_keys=[observation_id]
+    )
+    requested_by: Mapped["User"] = relationship("User", foreign_keys=[requested_by_id])
+    approved_by: Mapped[Optional["User"]] = relationship("User", foreign_keys=[approved_by_id])
+
+    __table_args__ = (
+        Index("ix_gate_deviations_gate_status", "gate_id", "status"),
+    )
+
+
 class GateTransitionLog(Base):
-    """Immutable compliance log recording every sign-off, plan approval, gate unlock, or blocked attempt."""
+    """Immutable compliance log recording every sign-off, plan approval, deviation, gate unlock, or blocked attempt."""
     __tablename__ = "gate_transition_logs"
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -289,7 +369,7 @@ class GateTransitionLog(Base):
     )
     action: Mapped[str] = mapped_column(
         String(40), index=True, nullable=False
-    )  # PLAN_SUBMITTED | PLAN_APPROVED | GATE_SUBMITTED | ADMIN1_SIGNED | ADMIN2_SIGNED | APPROVAL_REVOKED | GATE_UNLOCKED | TRANSITION_BLOCKED
+    )  # PLAN_SUBMITTED | PLAN_APPROVED | GATE_SUBMITTED | DEVIATION_LOGGED | DEVIATION_APPROVED | ADMIN1_SIGNED | ADMIN2_SIGNED | APPROVAL_REVOKED | GATE_UNLOCKED | TRANSITION_BLOCKED
     blocking_reasons: Mapped[List[Dict[str, Any]]] = mapped_column(
         JSONB, default=list, nullable=False
     )
@@ -351,7 +431,7 @@ class DMPActivity(Base):
     """
     Individual APQP activity row inside the Design Micro Plan (DMP).
     Stores dual PLAN vs. ACTUAL dates, progress %, department, predecessor dependency,
-    blocker flags, and document links for Concepts 1 & 2.
+    blocker flags, document links, and the 3-stage Maker -> Checker -> Approver chain.
     """
     __tablename__ = "dmp_activities"
 
@@ -370,7 +450,7 @@ class DMPActivity(Base):
     )  # Official APQP reference number (e.g., "2", "13", "21")
     activity_name: Mapped[str] = mapped_column(String(255), nullable=False)
     department: Mapped[str] = mapped_column(
-        String(60), default="DESIGN", nullable=False
+        String(60), default="DESIGN", server_default="DESIGN", nullable=False
     )  # DESIGN | QUALITY | ENGINEERING | TOOLING | PURCHASE | MANUFACTURING
 
     is_applicable: Mapped[bool] = mapped_column(
@@ -391,10 +471,38 @@ class DMPActivity(Base):
     actual_start_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     actual_end_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
 
-    progress_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # 0..100
-    is_blocker: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
+    progress_pct: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )  # 0..100
+    is_blocker: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", index=True, nullable=False
+    )
     blocker_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     document_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # 3-Stage Maker -> Checker -> Approver Sign-Off Chain (Sprint 1 Wiring)
+    signoff_stage: Mapped[str] = mapped_column(
+        String(30),
+        index=True,
+        default="MAKER_DRAFT",
+        server_default="MAKER_DRAFT",
+        nullable=False,
+    )  # MAKER_DRAFT | CHECKER_PENDING | APPROVER_PENDING | APPROVED
+    maker_submitted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    checker_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    checker_verified_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    approver_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approver_approved_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     status: Mapped[str] = mapped_column(
         String(30), index=True, default="NOT_STARTED", nullable=False
@@ -410,8 +518,15 @@ class DMPActivity(Base):
 
     gate: Mapped["ProjectGate"] = relationship("ProjectGate", back_populates="activities")
     owner: Mapped[Optional["User"]] = relationship("User", foreign_keys=[owner_user_id])
+    checker: Mapped[Optional["User"]] = relationship("User", foreign_keys=[checker_id])
+    approver: Mapped[Optional["User"]] = relationship("User", foreign_keys=[approver_id])
     depends_on: Mapped[Optional["DMPActivity"]] = relationship(
         "DMPActivity", remote_side=[id], foreign_keys=[depends_on_activity_id]
+    )
+    linked_checklists: Mapped[List["ProjectChecklist"]] = relationship(
+        "ProjectChecklist",
+        back_populates="linked_dmp_activity",
+        foreign_keys="ProjectChecklist.linked_dmp_activity_id",
     )
 
     __table_args__ = (
@@ -502,7 +617,10 @@ class ChecklistTemplateItem(Base):
 
 
 class ProjectChecklist(Base):
-    """Instantiated Quality Checksheet bound to a specific Project and Gate."""
+    """
+    Instantiated Quality Checksheet bound to a Project, Gate, and optional DMPActivity.
+    Tracks DMP timeline adherence (is_delayed_vs_dmp) for EQ delay enforcement.
+    """
     __tablename__ = "project_checklists"
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -517,6 +635,9 @@ class ProjectChecklist(Base):
     template_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("checklist_templates.id", ondelete="SET NULL"), nullable=True
     )
+    linked_dmp_activity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("dmp_activities.id", ondelete="SET NULL"), index=True, nullable=True
+    )
     sop_code: Mapped[str] = mapped_column(String(60), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     checkpoint_key: Mapped[str] = mapped_column(String(60), index=True, nullable=False)
@@ -524,11 +645,14 @@ class ProjectChecklist(Base):
     part_number_ref: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     rev_no: Mapped[str] = mapped_column(String(20), default="01", nullable=False)
     review_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    is_delayed_vs_dmp: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", index=True, nullable=False
+    )
     status: Mapped[str] = mapped_column(
         String(30), index=True, default="IN_PROGRESS", nullable=False
     )  # ON_TIME | IN_PROGRESS | DELAYED | POSTPONED | CLOSED_WITH_DELAY | NA
 
-    # Checksheet Verification & Approval Sign-offs (Concept 3)
+    # Checksheet Verification & Approval Sign-offs
     verified_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -548,6 +672,11 @@ class ProjectChecklist(Base):
 
     project: Mapped["Project"] = relationship("Project", back_populates="checklists")
     gate: Mapped["ProjectGate"] = relationship("ProjectGate", back_populates="checklists")
+    linked_dmp_activity: Mapped[Optional["DMPActivity"]] = relationship(
+        "DMPActivity",
+        back_populates="linked_checklists",
+        foreign_keys=[linked_dmp_activity_id],
+    )
     verified_by: Mapped[Optional["User"]] = relationship(
         "User", foreign_keys=[verified_by_id]
     )
@@ -613,7 +742,7 @@ class ChecklistResponse(Base):
 class Observation(Base):
     """
     Actionable defect / non-conformance ticket linked to a Checksheet item.
-    Any OPEN or OVERDUE ticket blocks Gate transition until closed and verified.
+    Any OPEN or OVERDUE ticket blocks Gate transition unless waived by an approved GateDeviation.
     """
     __tablename__ = "observations"
 

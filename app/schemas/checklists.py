@@ -171,6 +171,7 @@ class ProjectChecklistHeaderUpdateRequest(BaseModel):
     part_number_ref: Optional[str] = Field(default=None, max_length=100)
     rev_no: Optional[str] = Field(default=None, max_length=20)
     review_date: Optional[date] = None
+    linked_dmp_activity_id: Optional[uuid.UUID] = None
     status: Optional[
         Literal["ON_TIME", "IN_PROGRESS", "DELAYED", "POSTPONED", "CLOSED_WITH_DELAY", "NA"]
     ] = None
@@ -201,6 +202,8 @@ class ProjectChecklistSummaryOut(BaseModel):
     overdue_count: int
     na_count: int
     created_at: datetime
+    linked_dmp_activity_id: Optional[uuid.UUID] = None
+    is_delayed_vs_dmp: bool = False
 
 
 class ProjectChecklistDetailResponse(ProjectChecklistSummaryOut):

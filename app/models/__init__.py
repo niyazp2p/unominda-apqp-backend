@@ -5,6 +5,7 @@ from app.models.apqp import (
     ChecklistTemplateItem,
     DMPActivity,
     DMPRevision,
+    GateDeviation,
     GateTransitionLog,
     Observation,
     Project,
@@ -30,6 +31,7 @@ from app.models.employee import (
     WorkShift,
 )
 from app.models.cad_storage import CadDocument, CadPart, CadProduct
+from app.models.lab import LabMicroplan, LabTestOrder
 
 __all__ = [
     "Base",
@@ -46,6 +48,7 @@ __all__ = [
     "GateTransitionLog",
     "DMPRevision",
     "DMPActivity",
+    "GateDeviation",
     "ProjectMilestone",
     "ChecklistTemplate",
     "ChecklistTemplateItem",
@@ -61,4 +64,6 @@ __all__ = [
    "CadProduct", 
    "CadPart",
    "CadDocument",
+   "LabMicroplan",
+   "LabTestOrder"
 ]

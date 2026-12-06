@@ -1,14 +1,15 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import List, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.apqp import (
     ChecklistResponse,
+    GateDeviation,
     GateTransitionLog,
     Project,
     ProjectChecklist,
@@ -19,6 +20,9 @@ from app.schemas.apqp import UserRefOut
 from app.schemas.gate_dashboard import (
     GateApprovalActionResponse,
     GateBlockingReasonOut,
+    GateDeviationCreateRequest,
+    GateDeviationOut,
+    GateDeviationReviewRequest,
     GateReadinessResponse,
 )
 from app.services.checklist_service import ChecklistService
@@ -31,9 +35,178 @@ class GateTransitionManager:
       1. Approved DMP Baseline Plan before gate advancement
       2. Sequential Gate order (Gate N-1 completed)
       3. 100% completion of applicable DMP activities for Gate N
-      4. Zero Open or Overdue checksheet items / observations
+      4. Within-Gate Open-Point Lock (blocks Gate when open points exist unless waived by an active GateDeviation)
       5. Upline / Dual Admin digital sign-offs to unlock Gate N+1
     """
+
+    @staticmethod
+    async def _generate_deviation_code(db: AsyncSession) -> str:
+        year = datetime.now(timezone.utc).year
+        prefix = f"DEV-{year}-"
+        seq = (
+            await db.execute(
+                select(func.count(GateDeviation.id)).where(
+                    GateDeviation.deviation_code.like(f"{prefix}%")
+                )
+            )
+        ).scalar_one() + 1
+        candidate = f"{prefix}{seq:04d}"
+        while (
+            await db.execute(
+                select(GateDeviation.id).where(GateDeviation.deviation_code == candidate)
+            )
+        ).scalar_one_or_none():
+            seq += 1
+            candidate = f"{prefix}{seq:04d}"
+        return candidate
+
+    @staticmethod
+    def serialize_deviation(dev: GateDeviation, gate_number: int) -> GateDeviationOut:
+        return GateDeviationOut(
+            id=dev.id,
+            deviation_code=dev.deviation_code,
+            project_id=dev.project_id,
+            gate_id=dev.gate_id,
+            gate_number=gate_number,
+            observation_id=dev.observation_id,
+            reason=dev.reason,
+            mitigation_plan=dev.mitigation_plan,
+            expiry_date=dev.expiry_date,
+            status=dev.status,
+            requested_by=UserRefOut.model_validate(dev.requested_by),
+            approved_by=UserRefOut.model_validate(dev.approved_by)
+            if dev.approved_by
+            else None,
+            reviewer_remarks=dev.reviewer_remarks,
+            reviewed_at=dev.reviewed_at,
+            created_at=dev.created_at,
+        )
+
+    @classmethod
+    async def create_gate_deviation(
+        cls,
+        db: AsyncSession,
+        project_id: uuid.UUID,
+        gate_number: int,
+        payload: GateDeviationCreateRequest,
+        actor: User,
+        ip_address: str,
+    ) -> GateDeviationOut:
+        gate = (
+            await db.execute(
+                select(ProjectGate).where(
+                    ProjectGate.project_id == project_id,
+                    ProjectGate.gate_number == gate_number,
+                )
+            )
+        ).scalar_one_or_none()
+        if not gate:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gate not found.")
+
+        if payload.expiry_date < datetime.now(timezone.utc).date():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Deviation expiry_date cannot be in the past.",
+            )
+
+        dev_code = await cls._generate_deviation_code(db)
+        deviation = GateDeviation(
+            deviation_code=dev_code,
+            project_id=project_id,
+            gate_id=gate.id,
+            observation_id=payload.observation_id,
+            reason=payload.reason.strip(),
+            mitigation_plan=payload.mitigation_plan.strip(),
+            expiry_date=payload.expiry_date,
+            status="PENDING",
+            requested_by_id=actor.id,
+        )
+        db.add(deviation)
+        db.add(
+            GateTransitionLog(
+                project_id=project_id,
+                gate_id=gate.id,
+                actor_id=actor.id,
+                action="DEVIATION_LOGGED",
+                blocking_reasons=[{"deviation_code": dev_code, "reason": payload.reason}],
+                ip_address=ip_address,
+            )
+        )
+        await db.commit()
+
+        loaded = (
+            await db.execute(
+                select(GateDeviation)
+                .options(
+                    selectinload(GateDeviation.requested_by),
+                    selectinload(GateDeviation.approved_by),
+                )
+                .where(GateDeviation.id == deviation.id)
+            )
+        ).scalar_one()
+        return cls.serialize_deviation(loaded, gate_number)
+
+    @classmethod
+    async def review_gate_deviation(
+        cls,
+        db: AsyncSession,
+        deviation_id: uuid.UUID,
+        payload: GateDeviationReviewRequest,
+        approver: User,
+        ip_address: str,
+    ) -> GateDeviationOut:
+        if approver.role.name not in ("SUPER_ADMIN", "ADMIN_1", "ADMIN_2"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Admin or Super Admin can approve or reject Gate Deviations.",
+            )
+
+        dev = (
+            await db.execute(
+                select(GateDeviation)
+                .options(
+                    selectinload(GateDeviation.gate),
+                    selectinload(GateDeviation.requested_by),
+                    selectinload(GateDeviation.approved_by),
+                )
+                .where(GateDeviation.id == deviation_id)
+            )
+        ).scalar_one_or_none()
+        if not dev:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gate deviation not found.")
+
+        dev.status = payload.decision
+        dev.approved_by_id = approver.id
+        dev.reviewer_remarks = payload.reviewer_remarks
+        dev.reviewed_at = datetime.now(timezone.utc)
+
+        db.add(
+            GateTransitionLog(
+                project_id=dev.project_id,
+                gate_id=dev.gate_id,
+                actor_id=approver.id,
+                action=f"DEVIATION_{payload.decision}",
+                blocking_reasons=[
+                    {"deviation_code": dev.deviation_code, "remarks": payload.reviewer_remarks}
+                ],
+                ip_address=ip_address,
+            )
+        )
+        await db.commit()
+        await cls.evaluate_gate_readiness(db, dev.project_id, dev.gate.gate_number)
+        await db.commit()
+
+        loaded = (
+            await db.execute(
+                select(GateDeviation)
+                .options(
+                    selectinload(GateDeviation.requested_by),
+                    selectinload(GateDeviation.approved_by),
+                )
+                .where(GateDeviation.id == dev.id)
+            )
+        ).scalar_one()
+        return cls.serialize_deviation(loaded, dev.gate.gate_number)
 
     @staticmethod
     async def submit_gate_for_approval(
@@ -44,10 +217,6 @@ class GateTransitionManager:
         remarks: Optional[str],
         ip_address: str,
     ) -> tuple[GateReadinessResponse, Optional[User]]:
-        """
-        Req #5: Assigned project engineer submits a fully executed Gate to their
-        upline manager / Admin approvers for verification and next-gate unlock.
-        """
         stmt = (
             select(Project)
             .options(
@@ -94,6 +263,16 @@ class GateTransitionManager:
         readiness = await GateTransitionManager.evaluate_gate_readiness(
             db, project_id, gate_number
         )
+        if readiness.is_gate_locked:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "message": readiness.lock_reason
+                    or f"Gate {gate_number} is locked due to unwaived open points.",
+                    "blocking_reasons": [b.model_dump() for b in readiness.blocking_reasons],
+                },
+            )
+
         if not readiness.dmp_ready:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -129,8 +308,9 @@ class GateTransitionManager:
         upline = project.responsible_dsn.upline_manager if project.responsible_dsn else None
         return updated_readiness, upline
 
-    @staticmethod
+    @classmethod
     async def evaluate_gate_readiness(
+        cls,
         db: AsyncSession,
         project_id: uuid.UUID,
         gate_number: int,
@@ -141,6 +321,12 @@ class GateTransitionManager:
                 selectinload(Project.gates).selectinload(ProjectGate.activities),
                 selectinload(Project.gates).selectinload(ProjectGate.admin1_approved_by),
                 selectinload(Project.gates).selectinload(ProjectGate.admin2_approved_by),
+                selectinload(Project.gates)
+                .selectinload(ProjectGate.deviations)
+                .selectinload(GateDeviation.requested_by),
+                selectinload(Project.gates)
+                .selectinload(ProjectGate.deviations)
+                .selectinload(GateDeviation.approved_by),
                 selectinload(Project.gates)
                 .selectinload(ProjectGate.checklists)
                 .selectinload(ProjectChecklist.responses)
@@ -164,6 +350,21 @@ class GateTransitionManager:
 
         blocking_reasons: List[GateBlockingReasonOut] = []
         today = datetime.now(timezone.utc).date()
+
+        # Expire any lapsed deviations automatically
+        active_deviations: List[GateDeviation] = []
+        waived_obs_ids: set[uuid.UUID] = set()
+        has_gate_wide_waiver = False
+
+        for dev in gate.deviations or []:
+            if dev.status == "APPROVED" and dev.expiry_date < today:
+                dev.status = "EXPIRED"
+            if dev.status == "APPROVED":
+                active_deviations.append(dev)
+                if dev.observation_id:
+                    waived_obs_ids.add(dev.observation_id)
+                else:
+                    has_gate_wide_waiver = True
 
         if project.dmp_plan_status != "APPROVED_BASELINE":
             blocking_reasons.append(
@@ -220,7 +421,7 @@ class GateTransitionManager:
         )
         dmp_ready = len(incomplete_acts) == 0
 
-        # 3. Zero Open / Overdue Checksheet Items & Observation Tickets Check
+        # 3. Within-Gate Open-Point Lock & Observation Check (honoring active GateDeviations)
         open_chk_items = 0
         overdue_chk_items = 0
         open_obs_count = 0
@@ -233,26 +434,37 @@ class GateTransitionManager:
             for resp in chk.responses:
                 if resp.status in ("CLOSED", "NA"):
                     continue
-                is_item_overdue = resp.status == "OVERDUE" or any(
-                    o.status == "OVERDUE" or (o.status == "OPEN" and o.target_date < today)
+
+                unwaived_obs = [
+                    o
                     for o in (resp.observations or [])
+                    if o.status != "CLOSED" and o.id not in waived_obs_ids and not has_gate_wide_waiver
+                ]
+                is_waived_item = has_gate_wide_waiver or (
+                    len(resp.observations or []) > 0 and len(unwaived_obs) == 0
                 )
-                if is_item_overdue:
-                    overdue_chk_items += 1
-                else:
-                    open_chk_items += 1
 
-                blocking_reasons.append(
-                    GateBlockingReasonOut(
-                        rule="CHECKSHEET_ITEM_UNCLOSED",
-                        message=f"{chk.sop_code} Item #{resp.item_code} is '{'OVERDUE' if is_item_overdue else resp.status}'.",
-                        reference_id=str(resp.id),
-                        reference_code=f"{chk.sop_code}#{resp.item_code}",
+                if not is_waived_item:
+                    is_item_overdue = resp.status == "OVERDUE" or any(
+                        o.status == "OVERDUE" or (o.status == "OPEN" and o.target_date < today)
+                        for o in unwaived_obs
                     )
-                )
+                    if is_item_overdue:
+                        overdue_chk_items += 1
+                    else:
+                        open_chk_items += 1
 
-                for obs in resp.observations or []:
-                    if obs.id in seen_obs_ids or obs.status == "CLOSED":
+                    blocking_reasons.append(
+                        GateBlockingReasonOut(
+                            rule="CHECKSHEET_ITEM_UNCLOSED",
+                            message=f"{chk.sop_code} Item #{resp.item_code} is '{'OVERDUE' if is_item_overdue else resp.status}'.",
+                            reference_id=str(resp.id),
+                            reference_code=f"{chk.sop_code}#{resp.item_code}",
+                        )
+                    )
+
+                for obs in unwaived_obs:
+                    if obs.id in seen_obs_ids:
                         continue
                     seen_obs_ids.add(obs.id)
                     if obs.status == "OVERDUE" or obs.target_date < today:
@@ -268,12 +480,26 @@ class GateTransitionManager:
                         )
                     )
 
-        checklists_ready = (
-            open_chk_items == 0
-            and overdue_chk_items == 0
-            and open_obs_count == 0
-            and overdue_obs_count == 0
+        has_open_points = (
+            open_chk_items + overdue_chk_items + open_obs_count + overdue_obs_count
+        ) > 0
+        is_gate_locked = gate.status == "LOCKED" or has_open_points
+        lock_reason = (
+            f"Gate {gate_number} locked: {open_chk_items + overdue_chk_items} open checksheet point(s) and {open_obs_count + overdue_obs_count} unwaived observation(s)."
+            if has_open_points
+            else (
+                f"Gate {gate_number} locked until Gate {gate_number - 1} completes."
+                if gate.status == "LOCKED"
+                else None
+            )
         )
+
+        # Persist live within-gate lock flags onto ProjectGate
+        gate.has_open_points = has_open_points
+        gate.is_gate_locked = is_gate_locked
+        gate.lock_reason = lock_reason
+
+        checklists_ready = not has_open_points
 
         # 4. Dual Administrative / Upline Signatures
         admin1_signed = gate.admin1_approved_by_id is not None
@@ -315,6 +541,12 @@ class GateTransitionManager:
             gate_name=gate.gate_name,
             status=gate.status,
             rag_indicator=gate.rag_indicator,
+            has_open_points=has_open_points,
+            is_gate_locked=is_gate_locked,
+            lock_reason=lock_reason,
+            active_deviations=[
+                cls.serialize_deviation(d, gate.gate_number) for d in active_deviations
+            ],
             previous_gate_completed=previous_gate_completed,
             total_applicable_activities=len(applicable_acts),
             completed_activities=len(completed_acts),
@@ -350,14 +582,10 @@ class GateTransitionManager:
         project_id: uuid.UUID,
         gate_number: int,
         approver: User,
-        approval_slot: str,  # "ADMIN_1" | "ADMIN_2"
+        approval_slot: str,
         remarks: Optional[str],
         ip_address: str,
     ) -> GateApprovalActionResponse:
-        """
-        Executes atomic row-locked Gate approval by upline / Admin 1 & Admin 2.
-        Automatically unlocks Gate N+1 once both signatures and all quality checks pass.
-        """
         lock_stmt = (
             select(ProjectGate)
             .where(
@@ -484,6 +712,9 @@ class GateTransitionManager:
                 "CLOSED_WITH_DELAY" if had_delayed_activity else "COMPLETED"
             )
             locked_gate.rag_indicator = "GREEN"
+            locked_gate.is_gate_locked = False
+            locked_gate.has_open_points = False
+            locked_gate.lock_reason = None
             locked_gate.completed_at = now
 
             if gate_number < 4:
@@ -493,6 +724,8 @@ class GateTransitionManager:
                 )
                 if next_gate and next_gate.status == "LOCKED":
                     next_gate.status = "IN_PROGRESS"
+                    next_gate.is_gate_locked = False
+                    next_gate.lock_reason = None
                     next_gate.unlocked_at = now
                     project.current_gate_number = next_gate.gate_number
                     next_gate_unlocked = next_gate.gate_number

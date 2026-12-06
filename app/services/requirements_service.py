@@ -14,6 +14,7 @@ from app.models.requirements import ProjectRequirement, RequirementAuditLog
 from app.schemas.requirements import (
     KPIMetricCard,
     PaginatedRequirementsResponse,
+    RequirementActivityLinkageOut,
     RequirementConvertRequest,
     RequirementCreateRequest,
     RequirementOut,
@@ -26,7 +27,7 @@ from app.schemas.requirements import (
 
 
 class RequirementsService:
-    """Manages project-scoped requirements, KPI analytics, review workflows, and DMP conversion."""
+    """Manages project-scoped requirements, KPI analytics, DMP activity linkage metrics, review workflows, and DMP conversion."""
 
     @staticmethod
     def _base_load_options():
@@ -126,7 +127,48 @@ class RequirementsService:
             ),
         }
 
-        # Build Trend Series (even bucket spacing across trend_days)
+        # Requirement Tab <-> Activity Monitoring Linkage
+        linked_ids = [
+            r.converted_dmp_activity_id
+            for r in active_reqs
+            if r.converted_dmp_activity_id
+        ]
+        if linked_ids:
+            linked_acts = (
+                await db.execute(select(DMPActivity).where(DMPActivity.id.in_(linked_ids)))
+            ).scalars().all()
+        else:
+            linked_acts = (
+                await db.execute(
+                    select(DMPActivity).where(
+                        DMPActivity.project_id == project.id,
+                        DMPActivity.is_applicable.is_(True),
+                    )
+                )
+            ).scalars().all()
+
+        planned_cnt = sum(1 for a in linked_acts if a.is_applicable and a.status != "NA")
+        on_time_cnt = sum(1 for a in linked_acts if a.status == "COMPLETED")
+        closed_delay_cnt = sum(1 for a in linked_acts if a.status == "CLOSED_WITH_DELAY")
+        overdue_act_cnt = sum(
+            1
+            for a in linked_acts
+            if a.status == "DELAYED"
+            or (
+                a.is_applicable
+                and a.status not in ("COMPLETED", "CLOSED_WITH_DELAY", "NA")
+                and a.plan_end_date is not None
+                and a.plan_end_date < today
+            )
+        )
+
+        activity_linkage = RequirementActivityLinkageOut(
+            total_planned_activity=planned_cnt,
+            on_time_completed=on_time_cnt,
+            closed_with_delay=closed_delay_cnt,
+            overdue=overdue_act_cnt,
+        )
+
         trend_start = today - timedelta(days=trend_days - 1)
         counts_by_day: Dict[date, int] = {}
         for r in active_reqs:
@@ -151,7 +193,6 @@ class RequirementsService:
             )
             cursor += timedelta(days=step)
 
-        # Donut Chart Status Breakdown
         draft_cnt = sum(1 for r in active_reqs if r.status == "DRAFT")
         denom = max(1, tot_all)
         status_breakdown = [
@@ -181,15 +222,14 @@ class RequirementsService:
             ),
         ]
 
-        recent = [
-            RequirementOut.model_validate(r) for r in active_reqs[:10]
-        ]
+        recent = [RequirementOut.model_validate(r) for r in active_reqs[:10]]
 
         return RequirementsOverviewResponse(
             project_id=project.id,
             project_code=project.project_code,
             trend_days=trend_days,
             kpis=kpis,
+            activity_linkage=activity_linkage,
             trend_series=trend_series,
             status_breakdown=status_breakdown,
             recent_requirements=recent,

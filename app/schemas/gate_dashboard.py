@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 from pydantic import BaseModel, Field
 
 from app.schemas.apqp import UserRefOut
@@ -21,6 +21,34 @@ class GateBlockingReasonOut(BaseModel):
     reference_id: Optional[str] = None
     reference_code: Optional[str] = None
 
+class GateDeviationCreateRequest(BaseModel):
+    observation_id: Optional[uuid.UUID] = None
+    reason: str = Field(..., min_length=5, max_length=2000)
+    mitigation_plan: str = Field(..., min_length=5, max_length=2000)
+    expiry_date: date
+
+
+class GateDeviationReviewRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED"]
+    reviewer_remarks: Optional[str] = Field(default=None, max_length=1000)
+
+
+class GateDeviationOut(BaseModel):
+    id: uuid.UUID
+    deviation_code: str
+    project_id: uuid.UUID
+    gate_id: uuid.UUID
+    gate_number: int
+    observation_id: Optional[uuid.UUID] = None
+    reason: str
+    mitigation_plan: str
+    expiry_date: date
+    status: str
+    requested_by: UserRefOut
+    approved_by: Optional[UserRefOut] = None
+    reviewer_remarks: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    created_at: datetime
 
 class GateReadinessResponse(BaseModel):
     project_id: uuid.UUID
@@ -64,6 +92,10 @@ class GateReadinessResponse(BaseModel):
     ready_for_admin2: bool
     can_unlock_next_gate: bool
     blocking_reasons: List[GateBlockingReasonOut] = Field(default_factory=list)
+    has_open_points: bool = False
+    is_gate_locked: bool = False
+    lock_reason: Optional[str] = None
+    active_deviations: List[GateDeviationOut] = Field(default_factory=list)
 
 
 class GateApproveRequest(BaseModel):
@@ -181,3 +213,69 @@ class MasterMatrixResponse(BaseModel):
     cached: bool = False
     kpis: MasterMatrixKPIsOut
     rows: List[MasterMatrixRowOut] = Field(default_factory=list)
+
+# EQ Reflection & Performance Schemas
+class EQCustomerMixItemOut(BaseModel):
+    customer_name: str
+    project_count: int
+
+
+class EQActivityStatusSummaryOut(BaseModel):
+    total_activities: int
+    on_time_completed: int
+    in_progress: int
+    delayed: int
+    closed_with_delay: int
+    postponed: int
+    checksheets_delayed_vs_dmp: int
+
+
+class EQCustomerPerformanceOut(BaseModel):
+    customer_name: str
+    total_projects: int
+    on_time_activities: int
+    delayed_activities: int
+    open_points: int
+    average_rating: Decimal
+
+
+class EQProjectPerformanceOut(BaseModel):
+    project_id: uuid.UUID
+    project_code: str
+    customer_name: str
+    model_name: str
+    plant_location: str
+    current_gate_number: int
+    planned_activities: int
+    on_time_completed: int
+    closed_with_delay: int
+    overdue_activities: int
+    delayed_checksheets_vs_dmp: int
+    project_rating: Decimal
+    project_grade: str
+
+
+class EQPersonPerformanceOut(BaseModel):
+    user_id: uuid.UUID
+    employee_id: str
+    full_name: str
+    department: Optional[str] = None
+    plant_location: str
+    assigned_activities: int
+    on_time_completed: int
+    closed_with_delay: int
+    overdue_activities: int
+    open_observations: int
+    adherence_pct: float
+
+
+class EQReflectionResponse(BaseModel):
+    plant_scope: str
+    generated_at: datetime
+    cached: bool = False
+    total_projects: int
+    customer_wise_projects: List[EQCustomerMixItemOut] = Field(default_factory=list)
+    activity_status: EQActivityStatusSummaryOut
+    customer_performance: List[EQCustomerPerformanceOut] = Field(default_factory=list)
+    project_performance: List[EQProjectPerformanceOut] = Field(default_factory=list)
+    person_performance: List[EQPersonPerformanceOut] = Field(default_factory=list)

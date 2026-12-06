@@ -19,6 +19,7 @@ from app.models.identity import Role, User
 from app.schemas.apqp import (
     DMPActivityCreateRequest,
     DMPActivityOut,
+    DMPActivitySignoffRequest,
     DMPActivityUpdateRequest,
     DMPPlanApproveRequest,
     DMPPlanSubmitRequest,
@@ -68,10 +69,7 @@ async def get_project_dmp(
     current_user: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectDMPResponse:
-    """
-    Returns the complete Design Micro Plan (DMP) payload including baseline approval status,
-    header revision sign-offs, Customer OTS & Minda milestone tracks, and Gate-grouped W1-W4 activities.
-    """
+    """Returns the complete Design Micro Plan (DMP) matrix with Maker/Checker/Approver sign-off state."""
     await _get_project_with_plant_check(db, project_id, current_user)
     return await DMPService.build_full_dmp_response(db, project_id)
 
@@ -85,9 +83,7 @@ async def submit_dmp_baseline_plan(
     current_user: User = Depends(require_permission("dmp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectDMPResponse:
-    """
-    Req #3: Admin submits the completed planned DMP to Super Admin for final baseline approval.
-    """
+    """Admin submits the completed planned DMP to Super Admin for final baseline approval."""
     project = await _get_project_with_plant_check(db, project_id, current_user)
     result = await DMPService.submit_dmp_plan(
         db=db,
@@ -97,7 +93,6 @@ async def submit_dmp_baseline_plan(
         ip_address=_extract_client_ip(request),
     )
 
-    # Notify active SUPER_ADMIN users via Resend
     sa_stmt = (
         select(User)
         .join(Role, User.role_id == Role.id)
@@ -131,10 +126,7 @@ async def approve_dmp_baseline_plan(
     current_user: User = Depends(require_permission("dmp:plan_approve")),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectDMPResponse:
-    """
-    Req #3 & #6: Super Admin approves and protects the final planned DMP baseline,
-    unlocking execution for the assigned project engineer.
-    """
+    """Super Admin approves and protects the final planned DMP baseline."""
     await _get_project_with_plant_check(db, project_id, current_user)
     return await DMPService.approve_dmp_plan(
         db=db,
@@ -156,7 +148,7 @@ async def add_dmp_activity(
     current_user: User = Depends(require_permission("dmp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> DMPActivityOut:
-    """Adds a custom engineering activity row to a Gate (Admin before baseline lock, or Super Admin)."""
+    """Adds a custom engineering activity row to a Gate."""
     project = await _get_project_with_plant_check(db, project_id, current_user)
     DMPService.assert_can_edit_plan(project, current_user)
 
@@ -214,7 +206,13 @@ async def add_dmp_activity(
     loaded = (
         await db.execute(
             select(DMPActivity)
-            .options(selectinload(DMPActivity.owner), selectinload(DMPActivity.depends_on))
+            .options(
+                selectinload(DMPActivity.owner),
+                selectinload(DMPActivity.checker),
+                selectinload(DMPActivity.approver),
+                selectinload(DMPActivity.depends_on),
+                selectinload(DMPActivity.linked_checklists),
+            )
             .where(DMPActivity.id == new_act.id)
         )
     ).scalar_one()
@@ -228,15 +226,15 @@ async def update_dmp_activity(
     current_user: User = Depends(require_permission("dmp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> DMPActivityOut:
-    """
-    Enforces separation between Baseline Planning (Admin / Super Admin) and
-    Execution Tracking (Assigned Project Engineer once APPROVED_BASELINE is active).
-    """
+    """Updates baseline dates or execution progress with baseline protection and ownership checks."""
     stmt = (
         select(DMPActivity)
         .options(
             selectinload(DMPActivity.owner),
+            selectinload(DMPActivity.checker),
+            selectinload(DMPActivity.approver),
             selectinload(DMPActivity.depends_on),
+            selectinload(DMPActivity.linked_checklists),
             selectinload(DMPActivity.gate).selectinload(ProjectGate.project),
         )
         .where(DMPActivity.id == activity_id)
@@ -266,15 +264,12 @@ async def update_dmp_activity(
     update_fields = payload.model_dump(exclude_unset=True)
     touched_keys = set(update_fields.keys())
 
-    # 1. Baseline Plan Protection Check (Req #3 & #6)
     if touched_keys & (BASELINE_PLAN_FIELDS | {"owner_user_id"}):
         DMPService.assert_can_edit_plan(project, current_user)
 
-    # 2. Execution Ownership & Baseline Approval Check (Req #4)
     if touched_keys & EXECUTION_FIELDS:
         DMPService.assert_can_execute_activity(project, activity, current_user)
 
-        # Enforce predecessor activity dependency if configured
         if activity.depends_on and activity.depends_on.is_applicable:
             if activity.depends_on.status not in ("COMPLETED", "CLOSED_WITH_DELAY", "NA"):
                 raise HTTPException(
@@ -322,11 +317,47 @@ async def update_dmp_activity(
     refreshed = (
         await db.execute(
             select(DMPActivity)
-            .options(selectinload(DMPActivity.owner), selectinload(DMPActivity.depends_on))
+            .options(
+                selectinload(DMPActivity.owner),
+                selectinload(DMPActivity.checker),
+                selectinload(DMPActivity.approver),
+                selectinload(DMPActivity.depends_on),
+                selectinload(DMPActivity.linked_checklists),
+            )
             .where(DMPActivity.id == activity.id)
         )
     ).scalar_one()
     return DMPService.serialize_activity(refreshed, gate.gate_number, project)
+
+
+@router.post("/dmp/activities/{activity_id}/signoff", response_model=DMPActivityOut)
+async def signoff_dmp_activity(
+    activity_id: uuid.UUID,
+    payload: DMPActivitySignoffRequest,
+    current_user: User = Depends(require_permission("project:read")),
+    db: AsyncSession = Depends(get_db),
+) -> DMPActivityOut:
+    """
+    Executes the 3-stage Activity Deliverable Sign-Off Chain:
+      MAKER_SUBMIT -> CHECKER_VERIFY -> APPROVER_APPROVE (or REJECT_TO_MAKER).
+    """
+    stmt = (
+        select(DMPActivity)
+        .options(selectinload(DMPActivity.gate).selectinload(ProjectGate.project))
+        .where(DMPActivity.id == activity_id)
+    )
+    act = (await db.execute(stmt)).scalar_one_or_none()
+    if not act:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DMP activity not found.")
+
+    verify_plant_access(current_user, act.gate.project.plant_location)
+    return await DMPService.process_activity_signoff(
+        db=db,
+        activity_id=activity_id,
+        action=payload.action,
+        actor=current_user,
+        remarks=payload.remarks,
+    )
 
 
 @router.post("/projects/{project_id}/milestones", response_model=MilestoneOut)
@@ -336,10 +367,7 @@ async def upsert_project_milestone(
     current_user: User = Depends(require_permission("dmp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> MilestoneOut:
-    """
-    Pins or updates Customer OTS or Minda internal milestones.
-    Protects plan_date once DMP baseline is approved unless modified by Super Admin.
-    """
+    """Pins or updates Customer OTS or Minda internal milestones."""
     project = await _get_project_with_plant_check(db, project_id, current_user)
     if payload.plan_date is not None:
         DMPService.assert_can_edit_plan(project, current_user)
